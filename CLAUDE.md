@@ -65,7 +65,8 @@ Same domain → no CORS, no second platform.
 ### Veeqo integration
 
 - "Buy label" button uses `https://app.veeqo.com/orders?number=<order_number>` (filters Veeqo's orders list to that one order). Do **not** link to the order detail page — it doesn't expose the buy-label action.
-- `resolveMapping(storeId, ecom, rawSku)` is **smart-fallback**, not strict: it tries the store's configured column (ecom/sku/upc) first, then walks the other two indexes, probing the raw value as both the ecom and sku/upc key. Returns null only when nothing matches anywhere. (Was strict per-store until 62fe789 — a misconfigured store dropdown no longer silently empties SKU/UPC.)
+- `resolveMapping(storeId, ecom, rawSku)` is **smart-fallback**, not strict: it tries the store's configured column (ecom/sku/upc/d3) first, then walks the other indexes, probing the raw value as both the ecom and sku/upc/d3 key. Returns null only when nothing matches anywhere. (Was strict per-store until 62fe789 — a misconfigured store dropdown no longer silently empties SKU/UPC.)
+- A 4th lookup index, `MAPPING_BY_D3` (keyed on `mau_main_items.description_3`), exists for VSC-prefixed Walmart/Vintage-FBM items whose store SKU doesn't match ecom/sku/upc directly. Selectable per-store in Setup via `['d3','Description 3']`. Adding a 5th index later means: extend `rebuildMapping()`/`rebuildMappingFromMauRows()` to populate it, add a `tryX()` branch + type case in `resolveMapping()`, add the Setup dropdown option, and bump the IndexedDB cache `ver` if the cached row shape changes.
 - Veeqo line items expose both `sku_code` and `upc_code`. The same purchase order can return as **duplicate records** (same `number`, different `delivery_method`); deduped by `number` keeping the latest `updated_at` after the fetch loop (5c60ff9).
 
 ---
@@ -93,6 +94,7 @@ Things to re-check after touching the orders pipeline:
 - Insufficient-stock highlighting + filter toggle still work.
 - Sort arrows (▲/▼) still match the active column.
 - Bulk-select copy-to-clipboard still works.
+- `fetchOrders({background})` has two modes: manual button clicks (`background:false`) show the full-screen loading overlay and lock export buttons; auto-refresh + orders-tab-entry calls (`background:true`) build into a local buffer and atomically swap `ORDERS` only once complete — no overlay, no alerts, no export lock. Search/filter/sort never call `fetchOrders()` at all, only `refreshOrdersView()` against the cache.
 
 ---
 
@@ -113,6 +115,9 @@ Things to re-check after touching the orders pipeline:
 - **Diagnose "missing SKU/UPC" in the browser console first, before editing `resolveMapping`.** Have the user paste `!!MAPPING_BY_SKU['key']`, `Object.keys(MAPPING_BY_SKU).length`, and `ITEMS_SOURCE` into DevTools. A populated index + a `false` lookup = the row genuinely isn't in `mau_main_items` (source-data gap, often a Nav-side SQL view filtering a category like `ACC`) — no code change will surface it. Verify with a Supabase SQL Editor query (`where item_no=… or no_2=… or upc in (…)`) before assuming a lookup bug.
 - **Dump raw Veeqo orders with `copy(JSON.stringify(ORDERS.filter(o=>String(o.number)==='<num>'),null,2))` in the console.** Confirms the real line-item shape (both `sku_code` and `upc_code` are present) — faster than guessing at the JSON structure.
 - **Code review on direct-to-main repos: review commits, comment inline.** The `code-review` skill assumes PRs. On a no-PR repo, ask the user up front whether to review (a) this session's commits or (b) the last N commits on main, and where to put the output (inline vs a GH commit comment). Then run the same 5-agent + scoring pipeline against the commit range. Skip the gh-comment step.
+- **Don't over-interpret an ambiguous behavior-change request — ask before going broad.** "Don't fetch orders on search/filter" was read as "remove the tab-entry auto-fetch too," which the user didn't want (they still wanted the silent background buffer fetch on tab entry). Two asks that sound like they conflict usually don't — clarify with `AskUserQuestion` before deleting behavior, then land the narrower fix.
+- **429/rate-limit fixes: retry with backoff *and* lower concurrency, don't pick one.** Honoring `Retry-After` (or exponential backoff) in the request helper stops individual failures, but if the real cause is N concurrent request pairs hammering the API, also lower the concurrency cap — the two fixes address different failure modes of the same symptom.
+- **A "null-looking" data-quality report from the user may be a stale browser tab, not a code bug.** If a fix has been live for a while and a teammate still reports missing/blank fields, check the deployed code path: if it structurally can't produce a null (e.g. it defaults to `0`), the export ran from a tab that hadn't reloaded the new JS yet. Confirm via a direct Supabase query on the exact row/timestamp batch before assuming a logic bug — and check whether any dedupe-by-key logic (e.g. History's dedupe by order number) means the bad rows won't self-heal even after a refresh, so the user needs to decide whether to leave them or force a re-export.
 
 ---
 
