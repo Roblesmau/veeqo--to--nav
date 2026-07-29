@@ -1,0 +1,13 @@
+{
+  "name": "Veeqo → Nav: Orders Exporter",
+  "short_name": "Veeqo→Nav",
+  "description": "Pulls Veeqo orders, merges with Items/Bin data, and produces Nav-ready exports.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0f1115",
+  "theme_color": "#0f1115",
+  "icons": [
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
