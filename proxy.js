@@ -19,6 +19,10 @@ http.createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', 'x-api-key, content-type, accept');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+  // Let the browser read Veeqo's pagination headers cross-origin (the app uses
+  // X-Total-Pages-Count to parallelize order pagination). Same-origin /api on
+  // Vercel doesn't need this; the standalone proxy on a different port does.
+  res.setHeader('Access-Control-Expose-Headers', 'X-Total-Pages-Count, X-Total-Count, Retry-After');
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
 
   // Health check (used by Render/Netlify uptime pings)

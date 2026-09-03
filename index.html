@@ -1601,7 +1601,24 @@ $('userNameBtn').addEventListener('click', () => {
 // =========================================================
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function veeqoGet(path, params){
+// Global request pacer toward Veeqo. Veeqo allows ~5 req/s per API key
+// (leaky bucket, size 100). We space request *starts* ~250ms apart (≈4/s)
+// so fetch concurrency can be raised without bursting past the limit — the
+// old 429 fix was to drop concurrency to 2, which made large fetches crawl.
+const VEEQO_MIN_GAP_MS = 250;
+let _veeqoNextSlot = 0;
+async function veeqoPace(){
+  const now = Date.now();
+  const slot = Math.max(now, _veeqoNextSlot);
+  _veeqoNextSlot = slot + VEEQO_MIN_GAP_MS;
+  if (slot > now) await sleep(slot - now);
+}
+
+// veeqoGet(path, params)             -> parsed JSON body (back-compat)
+// veeqoGet(path, params, {meta:true}) -> { data, totalPages, totalCount }
+//   totalPages/totalCount come from Veeqo's X-Total-Pages-Count /
+//   X-Total-Count response headers and are null if absent.
+async function veeqoGet(path, params, { meta = false } = {}){
   const base = $('baseUrl').value.replace(/\/$/,'');
   // Support both absolute base URLs (e.g. http://localhost:8787) and
   // same-origin paths (e.g. /api). The 2nd arg is ignored for absolute URLs.
@@ -1613,8 +1630,17 @@ async function veeqoGet(path, params){
   // when Veeqo sends it; otherwise use exponential backoff (1s, 2s, 4s, 8s).
   const MAX_RETRIES = 5;
   for (let attempt = 0; ; attempt++){
+    await veeqoPace();
     const res = await fetch(url, { headers: { 'x-api-key': $('apiKey').value, 'Accept': 'application/json' } });
-    if (res.ok) return res.json();
+    if (res.ok){
+      const data = await res.json();
+      if (!meta) return data;
+      return {
+        data,
+        totalPages: parseInt(res.headers.get('X-Total-Pages-Count') || '', 10) || null,
+        totalCount: parseInt(res.headers.get('X-Total-Count') || '', 10) || null,
+      };
+    }
     if ((res.status === 429 || res.status === 503) && attempt < MAX_RETRIES){
       const retryAfter = parseFloat(res.headers.get('Retry-After'));
       const waitMs = Number.isFinite(retryAfter) ? retryAfter * 1000 : Math.min(1000 * 2**attempt, 8000);
@@ -1676,12 +1702,10 @@ $('apiKey').addEventListener('change', () => { if ($('apiKey').value) loadStores
 // And if the Base URL changes (e.g. switching to proxy)
 $('baseUrl').addEventListener('change', () => { if ($('apiKey').value) loadStores({ silent: true }); });
 
-// Runs async task functions with a concurrency cap. Used for the per-
-// status × per-channel order fetch below: each (status, channel) pair's own
-// pagination must stay sequential (page N depends on page N-1 not being a
-// short page), but the pairs themselves are independent and can overlap.
-// A cap (not unlimited Promise.all) avoids hammering the Veeqo API when many
-// statuses/stores are selected at once.
+// Runs async task functions with a concurrency cap, returning their results
+// in input order. Used for the order fetch below (page-1 probes, then a flat
+// batch of every remaining page). A cap (not unlimited Promise.all) bounds how
+// many requests are in flight; per-request start pacing lives in veeqoGet.
 async function runWithConcurrency(tasks, limit){
   const results = new Array(tasks.length);
   let next = 0;
@@ -1772,36 +1796,99 @@ async function fetchOrders({ background = false } = {}){
     const maxPages = parseInt($('maxPages').value || '20',10);
     const channels = storeIds.length ? storeIds : [null];
     const statuses = statusList.length ? statusList : [undefined]; // [undefined] = no status filter
-    // Each (status, channel) pair is fetched by its own task; pages within a
-    // pair stay sequential (page N depends on page N-1 not being short), but
-    // independent pairs run concurrently (capped) instead of one-at-a-time —
-    // this is what used to make a multi-status fetch take statuses×channels
-    // times as long as a single-status fetch.
+    // Each (status, channel) pair is fetched independently, capped concurrency.
+    // Pagination is parallelized: Veeqo returns X-Total-Pages-Count on page 1,
+    // so we fetch page 1 of every pair, learn the page counts, then fire every
+    // remaining page as one flat parallel batch instead of walking page-by-page
+    // (Veeqo's offset pagination costs 8–12s/page past ~page 15, so sequential
+    // walking of a large status was the main source of slow fetches).
     const pairs = [];
     for (const st of statuses) for (const ch of channels) pairs.push([st, ch]);
-    const FETCH_CONCURRENCY = 2;
-    log(`Fetching orders… (${channels.length} channel${channels.length===1?'':'s'} × ${statuses.length} status${statuses.length===1?'':'es'} = ${pairs.length} fetch${pairs.length===1?'':'es'}, up to ${FETCH_CONCURRENCY} at a time)`);
+    const FETCH_CONCURRENCY = 6; // req starts are paced to ~4/s in veeqoGet
+    const pageSizeN = (baseParams.page_size | 0) || 100;
 
-    const tasks = pairs.map(([st, ch]) => async () => {
-      const params = { ...baseParams };
-      if (st) params.status = st;
-      if (ch) params.channel_id = ch;
-      const label = `${st || 'any'}${ch ? ` · channel ${ch}` : ''}`;
-      for (let page=1; page<=maxPages; page++){
-        const data = await veeqoGet('/orders', { ...params, page });
+    // shipped/cancelled/refunded are only fetched to build the twin-hiding
+    // exclusion sets when selected ALONGSIDE an active status. On big accounts
+    // those have tens of thousands of orders; pull only the newest few pages in
+    // that case. Selected on their own, they're what the user wants to see — no cap.
+    const EXCLUSION_STATUSES = new Set(['shipped','cancelled','refunded']);
+    const hasActiveStatus = statusList.some(s => !EXCLUSION_STATUSES.has(s));
+    const EXCLUSION_MAX_PAGES = 3;
+    const pageCapFor = st =>
+      (hasActiveStatus && EXCLUSION_STATUSES.has(st)) ? Math.min(maxPages, EXCLUSION_MAX_PAGES) : maxPages;
+
+    const truncated = []; // { label, gotPages, totalPages }
+    const paramsFor = (st, ch, page) => {
+      const p = { ...baseParams, page };
+      if (st) p.status = st;
+      if (ch) p.channel_id = ch;
+      return p;
+    };
+    const labelFor = (st, ch) => `${st || 'any'}${ch ? ` · ch ${ch}` : ''}`;
+    // Stamp the channel we fetched against so resolveMapping() can route
+    // per-store regardless of how Veeqo populates o.channel.* (ch null in
+    // "all stores" mode → resolveMapping falls back to o.channel?.id).
+    const absorb = (arr, ch) => {
+      if (ch) for (const o of arr) o.__storeId = String(ch);
+      fetched.push(...arr);
+      if (!background) setLoadingOverlay(true, `Fetching orders from Veeqo — ${fetched.length} so far`);
+    };
+
+    log(`Fetching orders… (${pairs.length} status×channel fetch${pairs.length===1?'':'es'}, ${FETCH_CONCURRENCY} in parallel, pages parallelized)`);
+
+    // Phase 1 — page 1 of every pair.
+    const p1 = await runWithConcurrency(pairs.map(([st, ch]) => async () => {
+      const { data, totalPages } = await veeqoGet('/orders', paramsFor(st, ch, 1), { meta: true });
+      const arr = Array.isArray(data) ? data : (data.orders || []);
+      absorb(arr, ch);
+      const short = arr.length < pageSizeN;
+      const cap = pageCapFor(st);
+      const lastPage = Math.min(totalPages || 1, cap);
+      if (totalPages && totalPages > cap) truncated.push({ label: labelFor(st, ch), gotPages: cap, totalPages });
+      log(`${labelFor(st, ch)} p1: +${arr.length}${(totalPages && totalPages > 1) ? ` (of ${totalPages} pages)` : ''} (total ${fetched.length})`);
+      // totalPages absent + full page → fall back to a sequential walk for this pair.
+      return { st, ch, short, lastPage, unknownTotal: !totalPages && !short };
+    }), FETCH_CONCURRENCY);
+
+    // Phase 2 — every remaining page. Known page counts → one flat parallel
+    // batch; pairs with no header → sequential walk (rare fallback).
+    const restPages = [];
+    const seqPairs = [];
+    for (const r of p1){
+      if (!r || r.short) continue;
+      if (r.unknownTotal){ seqPairs.push([r.st, r.ch]); continue; }
+      for (let page = 2; page <= r.lastPage; page++) restPages.push([r.st, r.ch, page]);
+    }
+    const phase2 = [
+      ...restPages.map(([st, ch, page]) => async () => {
+        const data = await veeqoGet('/orders', paramsFor(st, ch, page));
         const arr = Array.isArray(data) ? data : (data.orders || []);
-        if (!arr.length){ log(`${label} p${page}: no more.`); break; }
-        // Stamp the channel we fetched these orders against so resolveMapping()
-        // can route per-store regardless of how Veeqo populates o.channel.*
-        // (For "all stores" mode ch is null and we fall back to o.channel?.id.)
-        if (ch) for (const o of arr) o.__storeId = String(ch);
-        fetched.push(...arr);
-        log(`${label} p${page}: +${arr.length} (total ${fetched.length})`);
-        if (!background) setLoadingOverlay(true, `Fetching orders from Veeqo — ${fetched.length} so far`);
-        if (arr.length < (params.page_size|0)) break;
-      }
-    });
-    await runWithConcurrency(tasks, FETCH_CONCURRENCY);
+        absorb(arr, ch);
+        log(`${labelFor(st, ch)} p${page}: +${arr.length} (total ${fetched.length})`);
+      }),
+      ...seqPairs.map(([st, ch]) => async () => {
+        for (let page = 2; page <= pageCapFor(st); page++){
+          const data = await veeqoGet('/orders', paramsFor(st, ch, page));
+          const arr = Array.isArray(data) ? data : (data.orders || []);
+          if (!arr.length) break;
+          absorb(arr, ch);
+          log(`${labelFor(st, ch)} p${page}: +${arr.length} (total ${fetched.length})`);
+          if (arr.length < pageSizeN) break;
+        }
+      }),
+    ];
+    if (phase2.length){
+      log(`Fetching ${restPages.length + seqPairs.length} more page group${(restPages.length + seqPairs.length)===1?'':'s'} in parallel…`);
+      await runWithConcurrency(phase2, FETCH_CONCURRENCY);
+    }
+
+    if (truncated.length){
+      const lines = truncated
+        .map(t => `• ${t.label}: got newest ${(t.gotPages*pageSizeN).toLocaleString()} of ~${(t.totalPages*pageSizeN).toLocaleString()} orders`)
+        .join('\n');
+      log(`⚠ Result truncated — narrow the date range for the full set:\n${lines}`, 'badge-warn');
+      if (!background) alert(`Some statuses have more orders than the page limit, so only the newest were fetched:\n\n${lines}\n\nNarrow the date range (or raise "Max pages" in Setup) for the complete set.`);
+    }
     // Atomic swap: ORDERS keeps showing the previous complete dataset for the
     // whole fetch above; everything from here to the final previewOrders()
     // operates on the new one.

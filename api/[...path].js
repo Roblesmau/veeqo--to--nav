@@ -55,6 +55,9 @@ module.exports = async function handler(req, res) {
 
   // Allow the page to read the response (defensive — same-origin already, but doesn't hurt).
   res.setHeader('Access-Control-Allow-Origin', '*');
+  // Expose Veeqo's pagination headers so a cross-origin caller can read them
+  // (the app parallelizes order pagination off X-Total-Pages-Count).
+  res.setHeader('Access-Control-Expose-Headers', 'X-Total-Pages-Count, X-Total-Count, Retry-After');
 
   const buf = Buffer.from(await upstream.arrayBuffer());
   res.end(buf);
