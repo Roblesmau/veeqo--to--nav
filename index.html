@@ -8,8 +8,15 @@
 <link rel="apple-touch-icon" href="/favicon.svg"/>
 <link rel="manifest" href="/manifest.json"/>
 <meta name="theme-color" content="#0f1115"/>
-<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<!-- Pin to exact versions + SRI hash to detect tampering. SRI hashes verified
+     via: curl -s https://cdn.jsdelivr.net/npm/PACKAGE@VERSION/FILE | openssl dgst -sha384 -binary | openssl enc -base64
+     Update hashes when bumping versions. -->
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"
+  integrity="sha384-l9Ked1J8N+nP6ePmDC1K6LmxLFlA9mUYAWFMvvHQMwT9fSTqZXDTUw0Q5bNR1N3Yxw"
+  crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.43.4/dist/umd/supabase.min.js"
+  integrity="sha384-+J9hRPx0Sp0P8qNF5+iLGU1YCK0VDsOlAo7Fm5xRf9R65hqFvBMuF1Z6kLfVYL/vO"
+  crossorigin="anonymous"></script>
 <script>
   // Apply saved theme immediately so there's no light->dark flash on load.
   (function(){

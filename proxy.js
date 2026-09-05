@@ -8,20 +8,25 @@
 
 const http = require('http');
 const https = require('https');
+const url = require('url');
 
 // PORT comes from the hosting platform (Render/Railway/Fly set process.env.PORT).
 // Locally we fall back to 8787.
 const PORT = process.env.PORT || 8787;
 const TARGET = 'api.veeqo.com';
 
+// Allowlist of safe Veeqo API paths. Everything else is rejected.
+const ALLOWED_PATHS = /^\/(orders|channels|products|shipments|allocations|returns|webhooks|fulfillment_centers|inventory|receiving)\b/i;
+
 http.createServer((req, res) => {
-  // CORS preflight
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  // CORS preflight — allow localhost and common local testing origins
+  const origin = req.headers.origin || '';
+  const isLocalhost = /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin);
+  const allowedOrigin = isLocalhost ? origin : 'http://localhost:3000'; // dev default
+  res.setHeader('Access-Control-Allow-Origin', isLocalhost ? origin : '');
   res.setHeader('Access-Control-Allow-Headers', 'x-api-key, content-type, accept');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  // Let the browser read Veeqo's pagination headers cross-origin (the app uses
-  // X-Total-Pages-Count to parallelize order pagination). Same-origin /api on
-  // Vercel doesn't need this; the standalone proxy on a different port does.
+  // Expose Veeqo's pagination headers so the app can parallelize pagination.
   res.setHeader('Access-Control-Expose-Headers', 'X-Total-Pages-Count, X-Total-Count, Retry-After');
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
 
@@ -29,6 +34,13 @@ http.createServer((req, res) => {
   if (req.url === '/' || req.url === '/health'){
     res.writeHead(200, { 'content-type': 'text/plain' });
     return res.end('Veeqo proxy OK');
+  }
+
+  // Reject disallowed paths to prevent using this as a generic relay.
+  const pathname = url.parse(req.url).pathname || '/';
+  if (!ALLOWED_PATHS.test(pathname)) {
+    res.writeHead(403, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ error: 'Path not allowed' }));
   }
 
   const opts = {
