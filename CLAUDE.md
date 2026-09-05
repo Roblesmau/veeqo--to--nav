@@ -16,7 +16,7 @@ A **single-file** web app (`index.html`) that:
 **Deploy target:** Vercel (static `index.html` + `api/[...path].js` serverless proxy).
 Same domain → no CORS, no second platform.
 
-**Team sync:** Supabase (Postgres + Storage, anon key, RLS open per `SUPABASE_SETUP.md`).
+**Team sync:** Supabase (Postgres + Storage, magic-link auth gate). Email login required; RLS policies require `auth.role() = 'authenticated'`. See `SUPABASE_AUTH_SETUP.sql`.
 
 ---
 
@@ -56,11 +56,31 @@ Same domain → no CORS, no second platform.
 - Zone Code column is the source of truth for zone filtering; Bin Code is a fallback heuristic.
 - **Scanner-tolerant UPC search.** Filter inputs strip leading zeros on both the needle and the haystack so a scanned `09856` matches a DB value of `9856` (regex: `/^0+(?=\d)/`). Apply in both the orders preview and the merged-results filter.
 
-### Security (stored XSS)
+### Security
 
+**Stored XSS defense:**
 - `esc()` escapes `& < > " '` — the quotes matter because it's used **inside HTML attributes** (`value="${esc(x)}"`), not just text. Don't "simplify" it back to just `& < >`.
 - **Every** interpolation into `innerHTML` must run through `esc()`, including `<option>` value *and* text. Team-shared data is untrusted: History rows (customer/SKU), uploaded Items/Bin **column headers**, and **zone codes** all round-trip through Supabase to other teammates' browsers. A stored payload could read the Veeqo API key from their `localStorage`.
 - Prefer `createElement` + `textContent` (DOM-safe, like the sheet-name pickers) for new dropdowns rather than `innerHTML` string-building.
+
+**Server-side hardening (vercel.json + api/[...path].js):**
+- **Content-Security-Policy (CSP):** Restricts script sources to `'self'` (inline is forbidden) + jsDelivr. Blocks XSS injection + inline event handlers.
+- **Subresource Integrity (SRI):** All CDN `<script>` tags have `integrity="sha384-…"` hashes. Tampering with jsDelivr scripts = hash mismatch → browser rejects.
+- **Path allowlist (api/[...path].js + proxy.js):** Only forwards `/orders`, `/channels`, `/products`, etc. Prevents using the proxy as a generic relay.
+- **CORS origin lock:** Proxy only responds to same-origin (`veeqo-to-nav.vercel.app`) or localhost dev. Prevents cross-site requests.
+- **No reverse engineering:** `X-Robots-Tag: noindex, nofollow` disables search-engine indexing. `Referrer-Policy: strict-origin-when-cross-origin` leaks no query strings cross-domain.
+
+### Authentication & RLS
+
+- **Login gate:** Page loads a modal before any app content if the user is not authenticated. `initAuth()` runs on load and shows/hides the modal via `updateAuthUI()`.
+- **Magic link flow:** `sendMagicLink(email)` triggers a Supabase magic-link email. User clicks the link, which redirects back to the app + auto-logs in. `persistSession: true` keeps the session across page reloads.
+- **RLS is authenticated-only:** All Supabase policies now require `auth.role() = 'authenticated'`. The anon key alone can no longer read or write. See `SUPABASE_AUTH_SETUP.sql` — run it in the Supabase SQL Editor **after** enabling Email auth in the Supabase dashboard.
+- **Setup checklist (one-time):**
+  1. Supabase dashboard → Authentication → Providers → Enable "Email" + "Confirm email" (magic link).
+  2. Authentication → URL Configuration → set your deployed domain (`https://veeqo-to-nav.vercel.app`).
+  3. Supabase SQL Editor → paste and run `SUPABASE_AUTH_SETUP.sql`.
+- **Email display:** User email is parsed as `email.split('@')[0]` for the display name (e.g. `roblesmau@gmail.com` → `"roblesmau"`).
+- **GitHub repo privacy:** Make the repo private (Settings → General → Visibility) to prevent source + Supabase project ref exposure via public GitHub.
 
 ### Veeqo integration
 
