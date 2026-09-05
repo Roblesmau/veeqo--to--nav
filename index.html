@@ -172,6 +172,19 @@
   <div class="loading-msg">Please wait while loading…</div>
   <div class="loading-sub" id="loadingSub">Fetching orders from Veeqo</div>
 </div>
+<!-- Auth gate: login screen shown until user authenticates. -->
+<div id="authModal" style="position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;background:rgba(10,14,22,.95);backdrop-filter:blur(3px)">
+  <div style="background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:32px;max-width:400px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,.3)">
+    <h2 style="margin:0 0 8px;font-size:24px">Sign in to Veeqo → Nav</h2>
+    <p style="margin:0 0 24px;color:var(--muted);font-size:14px">Your team's shared exports. Email required.</p>
+    <div style="margin-bottom:16px">
+      <label style="display:block;margin-bottom:8px;color:var(--muted);font-size:12px">Email</label>
+      <input id="authEmail" type="email" placeholder="you@company.com" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--text)">
+    </div>
+    <button id="authSendLink" style="width:100%;padding:10px;background:var(--accent);color:white;border:none;border-radius:6px;cursor:pointer;font-weight:600;margin-bottom:12px">Send magic link</button>
+    <p id="authStatus" style="margin:0;text-align:center;font-size:12px;color:var(--muted);height:20px"></p>
+  </div>
+</div>
 <header>
   <h1>Veeqo → Nav</h1>
   <span class="sub">Fetch orders · merge with UPC / local SKU mapping · export</span>
@@ -1067,8 +1080,81 @@ const SB_ANON_KEY = 'veeqo_to_nav_sb_anon';
 const SB_URL  = (localStorage.getItem(SB_URL_KEY)  || '').trim();
 const SB_ANON = (localStorage.getItem(SB_ANON_KEY) || '').trim();
 const sb = (window.supabase && SB_URL && SB_ANON)
-  ? window.supabase.createClient(SB_URL, SB_ANON, { auth: { persistSession: false } })
+  ? window.supabase.createClient(SB_URL, SB_ANON, { auth: { persistSession: true } })
   : null;
+
+// =========================================================
+// Auth gate: redirect unauthenticated users to login
+// =========================================================
+let authUser = null;
+let authReady = false;
+
+async function initAuth(){
+  if (!sb) { authReady = true; return; } // No Supabase = no auth gate
+  try {
+    const { data: { session } } = await sb.auth.getSession();
+    authUser = session?.user || null;
+    if (!authUser){
+      // Check for a fresh auth from magic link
+      const { data: { session: newSession } } = await sb.auth.getSession();
+      authUser = newSession?.user || null;
+    }
+  } catch(e){ console.error('Auth check failed:', e); }
+  authReady = true;
+  updateAuthUI();
+}
+
+function updateAuthUI(){
+  const modal = $('authModal');
+  const main = document.querySelector('main');
+  const header = document.querySelector('header');
+  const tabs = document.querySelector('.tabs');
+  if (!modal) return;
+
+  if (authUser){
+    // User is logged in — show the app
+    modal.style.display = 'none';
+    if (header) header.style.display = '';
+    if (tabs) tabs.style.display = '';
+    if (main) main.style.display = '';
+    setDisplayName(authUser.email.split('@')[0]); // Use email prefix as display name
+  } else {
+    // User not logged in — hide the app and show login
+    modal.style.display = 'flex';
+    if (header) header.style.display = 'none';
+    if (tabs) tabs.style.display = 'none';
+    if (main) main.style.display = 'none';
+  }
+}
+
+async function sendMagicLink(){
+  if (!sb || !authUser === undefined) return; // Auth not ready yet
+  const email = ($('authEmail')?.value || '').trim().toLowerCase();
+  if (!email) {
+    $('authStatus').textContent = 'Enter your email';
+    return;
+  }
+  const btn = $('authSendLink');
+  const orig = btn.textContent;
+  btn.disabled = true;
+  $('authStatus').textContent = 'Sending…';
+  try {
+    const { error } = await sb.auth.signInWithOtp({ email });
+    if (error) throw error;
+    $('authStatus').textContent = 'Check your email for a link';
+  } catch(e){
+    $('authStatus').textContent = 'Error: ' + (e.message || 'Failed');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+$('authSendLink')?.addEventListener('click', sendMagicLink);
+$('authEmail')?.addEventListener('keypress', e => e.key === 'Enter' && sendMagicLink());
+
+// Call initAuth on page load
+initAuth();
 
 function getDisplayName(){ return localStorage.getItem('veeqo_to_nav_user') || ''; }
 function setDisplayName(n){ try { localStorage.setItem('veeqo_to_nav_user', n); } catch {} syncUserBtn(); }
